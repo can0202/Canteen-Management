@@ -26,7 +26,7 @@ Bạn là AI coding assistant hỗ trợ xây dựng hệ thống "Quản lý nh
 BỐI CẢNH NGHIỆP VỤ:
 - Công ty có nhà ăn nội bộ, cần quản lý: danh sách nhân sự có mặt, đăng ký ăn cơm hàng ngày/hàng tuần, sinh mã QR cá nhân để check-in tại quầy, quét QR bằng máy POS (đầu đọc barcode chế độ USB-Keyboard/HID), ghi log ăn cơm, dashboard realtime.
 - Có 3 role: `user` (nhân viên ăn cơm), `scanner` (nhân viên vận hành quầy/máy POS), `admin` (quản trị).
-- Dữ liệu gốc nhân sự đồng bộ định kỳ từ SharePoint List (ListUserAtt) qua Microsoft Graph API — không code phần này trước, để cuối.
+- Dữ liệu gốc nhân sự đồng bộ từ SharePoint List (ListUserAtt) — KHÔNG dùng Microsoft Graph API trực tiếp (không có quyền tạo App Registration/OAuth2). Thay vào đó dùng: (A) admin upload file Excel/CSV export thủ công từ SharePoint, hoặc (B) Power Automate flow đẩy dữ liệu qua webhook. Không code phần này trước, để cuối (xem Prompt 11, 12).
 
 STACK BẮT BUỘC:
 - Frontend: ReactJS + Vite + TypeScript + TailwindCSS + shadcn/ui + TanStack Query + Zustand + React Router.
@@ -124,7 +124,7 @@ Yêu cầu thêm:
 1. Tạo file src/lib/supabase.ts khởi tạo Supabase client từ biến môi trường VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY.
 2. Tạo src/features/auth/AuthContext.tsx (React Context + hook useAuth()):
    - Lưu session hiện tại, thông tin user (join từ bảng users theo auth_uid).
-   - Hàm login(userId, password): quy đổi userId thành email nội bộ dạng `${userId}@noibo.local` để gọi supabase.auth.signInWithPassword.
+   - Hàm login(userId, password): quy đổi userId thành email nội bộ dạng `${userId}@nhirdaramani.com` để gọi supabase.auth.signInWithPassword.
    - Hàm logout().
    - Hàm changePassword(newPassword).
    - Tự động lắng nghe onAuthStateChange để cập nhật state.
@@ -266,21 +266,107 @@ Xây dựng trang AdminMenuPlanPage (src/features/menu/pages/AdminMenuPlanPage.t
 
 ---
 
-## PROMPT 11 — ĐỒNG BỘ SHAREPOINT (LÀM SAU CÙNG)
+## PROMPT 11 — ĐỒNG BỘ SHAREPOINT: PHƯƠNG ÁN A (UPLOAD FILE EXCEL/CSV THỦ CÔNG)
 
 ```
-Viết Edge Function `sync-sharepoint-users` (Deno, chạy theo lịch qua Supabase Scheduled Function, ví dụ mỗi ngày 5h sáng):
-- Xác thực với Microsoft Graph API bằng OAuth2 client credentials flow (lấy tenant_id, client_id, client_secret từ biến môi trường).
-- Gọi Graph API lấy toàn bộ item của SharePoint List "ListUserAtt" (phân trang theo @odata.nextLink, xử lý tối đa 200 item/request).
-- Với mỗi item: upsert vào bảng users (user_id, full_name, department, status) — nếu user đã tồn tại thì chỉ update các trường thay đổi, không tạo lại auth account.
-- Với user mới hoàn toàn: tạo auth account qua supabase.auth.admin.createUser với email giả `${userId}@noibo.local`, mật khẩu mặc định lấy từ biến môi trường DEFAULT_PASSWORD, đặt is_first_login = true.
-- Ghi log kết quả đồng bộ (số user mới, số user cập nhật, lỗi nếu có) vào 1 bảng sync_logs đơn giản để admin xem lại.
-- Bọc toàn bộ trong try/catch, nếu lỗi giữa chừng không làm mất dữ liệu cũ (transaction hoặc xử lý idempotent).
+Bối cảnh nghiệp vụ: KHÔNG có quyền tạo App Registration/OAuth2 trên Azure AD, nên KHÔNG gọi trực
+tiếp Microsoft Graph API. Quy trình thực tế thay thế:
+  1. Khoảng 9h sáng hàng ngày, HR chốt điểm danh, cập nhật SharePoint List "ListUserAtt".
+  2. Admin (người có quyền xem SharePoint list, không cần quyền Azure AD) vào SharePoint, bấm
+     "Export to Excel" (tính năng có sẵn của SharePoint) để tải file .xlsx về máy.
+  3. Admin vào app Canteen → màn hình "Đồng bộ dữ liệu" → chọn file .xlsx vừa tải → Upload.
+  4. Hệ thống đọc file, đối chiếu và cập nhật bảng users.
+
+Yêu cầu triển khai:
+
+1. Tạo bảng sync_logs (nếu chưa có trong Prompt 2): sync_id (bigint identity PK),
+   triggered_by (text, user_id admin thực hiện), source (text, giá trị 'excel_upload' hoặc
+   'power_automate' để phân biệt sau này với Prompt 12), file_name (text nullable),
+   started_at, finished_at, new_users_count (int), updated_users_count (int),
+   error_count (int), error_detail (jsonb nullable — lưu danh sách dòng lỗi cụ thể),
+   status (enum: success/partial_error/failed).
+
+2. Xác định trước cấu trúc cột chuẩn của file Excel export từ SharePoint List "ListUserAtt"
+   (thường gồm các cột như: ID, Title/UserId, FullName, Department, Status...). Nếu chưa rõ tên cột
+   chính xác, tạm giả định các cột: MaNhanVien, HoTen, PhongBan, TrangThai — và ghi chú rõ trong
+   code để dễ chỉnh lại khi có file mẫu thật.
+
+3. Viết Edge Function `sync-users-from-excel` (Deno):
+   - Nhận file upload dạng multipart/form-data (hoặc base64 nếu multipart phức tạp trong Deno,
+     tuỳ hỗ trợ của Supabase Edge Functions).
+   - Chỉ cho phép role admin gọi (kiểm tra JWT + role trong DB).
+   - Dùng thư viện đọc xlsx phù hợp với Deno (ví dụ xlsx qua esm.sh, hoặc parse CSV nếu admin export
+     dạng CSV thay vì xlsx — CSV đơn giản và ít lỗi hơn, ưu tiên hỗ trợ CSV trước, xlsx là tuỳ chọn
+     thêm sau).
+   - Parse từng dòng, validate dữ liệu bắt buộc (mã nhân viên, họ tên không được trống).
+   - Với mỗi dòng hợp lệ: upsert vào bảng users (user_id, full_name, department, status) — chỉ update
+     trường thay đổi so với dữ liệu hiện có.
+   - Với user mới hoàn toàn (user_id chưa từng có trong hệ thống): tạo auth account qua
+     supabase.auth.admin.createUser với email giả `${userId}@noibo.local`, mật khẩu mặc định lấy
+     từ biến môi trường DEFAULT_PASSWORD, đặt is_first_login = true.
+   - Dòng nào lỗi (thiếu dữ liệu, sai định dạng) thì bỏ qua, ghi lại vào error_detail kèm số thứ tự
+     dòng trong file để admin biết dòng nào cần sửa lại trên SharePoint, KHÔNG làm dừng toàn bộ quá
+     trình vì 1 dòng lỗi.
+   - Ghi kết quả vào sync_logs (source = 'excel_upload'), trả về tóm tắt:
+     { newUsers, updatedUsers, errors: [{ row, reason }], durationMs }.
+
+4. Xây dựng màn hình AdminSyncPage (hoặc tích hợp vào AdminUsersPage đã có):
+   - Khu vực upload file (dùng shadcn, kéo-thả hoặc bấm chọn file), chỉ nhận .xlsx/.csv, giới hạn
+     dung lượng hợp lý (ví dụ tối đa 5MB).
+   - Preview nhanh vài dòng đầu file trước khi xác nhận upload (giúp admin kiểm tra đúng file, đúng
+     định dạng cột trước khi chạy đồng bộ thật).
+   - Nút "Xác nhận đồng bộ" → gọi Edge Function, hiển thị loading rõ ràng trong lúc xử lý.
+   - Sau khi xong: hiển thị dialog tóm tắt kết quả (số user mới/cập nhật/lỗi), nếu có lỗi thì liệt
+     kê bảng chi tiết dòng lỗi + lý do để admin sửa file gốc rồi upload lại.
+   - Hiển thị "Lần đồng bộ gần nhất: [thời gian] bởi [tên admin], nguồn: Excel" lấy từ sync_logs
+     mới nhất.
 ```
 
 ---
 
-## PROMPT 12 — CẤU HÌNH PWA
+## PROMPT 12 — ĐỒNG BỘ SHAREPOINT: PHƯƠNG ÁN B (POWER AUTOMATE ĐẨY DỮ LIỆU QUA WEBHOOK)
+
+```
+Bối cảnh nghiệp vụ: đây là phương án nâng cấp, thực hiện SAU khi bộ phận IT hỗ trợ tạo 1 Power
+Automate flow (dùng chính tài khoản Microsoft 365 của người tạo flow để đọc SharePoint, KHÔNG cần
+App Registration/OAuth2 Client Credentials). Flow bên Power Automate sẽ tự đọc SharePoint List
+"ListUserAtt" và gửi dữ liệu sang hệ thống qua 1 webhook URL do chúng ta cung cấp. Nhiệm vụ ở đây
+là chuẩn bị phía backend để SẴN SÀNG nhận dữ liệu đó — phần cấu hình Power Automate flow sẽ do
+IT/admin M365 tự làm trên giao diện Power Automate, không thuộc phạm vi code.
+
+Yêu cầu triển khai:
+
+1. Viết Edge Function `webhook-sharepoint-sync` (Deno) đóng vai trò webhook nhận dữ liệu:
+   - Endpoint public nhưng bảo vệ bằng 1 secret key riêng (KHÔNG dùng JWT user thông thường, vì
+     bên gọi là Power Automate, không phải người dùng đăng nhập app):
+     + Yêu cầu header `x-webhook-secret` khớp với biến môi trường WEBHOOK_SECRET (chuỗi ngẫu nhiên
+       dài, tự sinh 1 lần, cấu hình cả 2 phía: Supabase secrets và trong Power Automate flow).
+     + Từ chối request nếu thiếu hoặc sai secret, trả về 401.
+   - Input mong đợi: JSON dạng mảng các object, mỗi object gồm { userId, fullName, department,
+     status }, do Power Automate tổng hợp sẵn từ SharePoint List rồi gửi sang.
+   - Logic xử lý giống hệt Prompt 11 (upsert vào bảng users, tạo auth account cho user mới,
+     is_first_login = true, ghi sync_logs với source = 'power_automate', triggered_by = 'power-automate-flow').
+   - Trả về JSON tóm tắt kết quả để Power Automate flow có thể hiển thị lại hoặc gửi email thông báo
+     nếu muốn (không bắt buộc phải xử lý ở phía mình).
+
+2. Viết thêm 1 đoạn hướng dẫn dạng comment/README ngắn (file docs/power-automate-setup.md) mô tả
+   CHO PHÍA IT/ADMIN M365 các bước cần làm trên Power Automate (không phải code, chỉ là tài liệu):
+   - Tạo Instant Cloud Flow hoặc Scheduled Cloud Flow.
+   - Action "Get items" (SharePoint) lấy toàn bộ ListUserAtt.
+   - Action "HTTP" gửi POST tới webhook URL của Edge Function, header x-webhook-secret, body là
+     JSON mảng dữ liệu đã map đúng field.
+   - Gợi ý: có thể để Trigger dạng "Manual trigger a flow" nếu vẫn muốn giữ tính "chủ động bấm"
+     giống Phương án A, hoặc dùng Recurrence trigger nếu sau này công ty đồng ý cho chạy tự động.
+
+3. Bổ sung vào AdminSyncPage (đã tạo ở Prompt 11) thêm 1 tab/khu vực hiển thị:
+   - Trạng thái đồng bộ từ nguồn "Power Automate" (nếu có) song song với nguồn "Excel upload" —
+     dùng chung 1 bảng sync_logs, chỉ lọc theo cột source để phân biệt hiển thị.
+   - Không cần nút bấm nào ở đây vì trigger nằm bên phía Power Automate, chỉ hiển thị lịch sử.
+```
+
+---
+
+## PROMPT 13 — CẤU HÌNH PWA
 
 ```
 1. Cài và cấu hình vite-plugin-pwa trong vite.config.ts: registerType 'autoUpdate', tạo manifest.json với tên "Nhà Ăn Nội Bộ", theme_color #1E22AA, background_color #F8F9FC, icons (tạo placeholder 192x192 và 512x512).
@@ -290,8 +376,7 @@ Viết Edge Function `sync-sharepoint-users` (Deno, chạy theo lịch qua Supab
 ```
 
 ---
-
-## PROMPT 13 — LOAD TEST LUỒNG QUÉT QR
+## PROMPT 14 — LOAD TEST LUỒNG QUÉT QR
 
 ```
 Viết 1 script (Node.js, dùng thư viện autocannon hoặc k6) để giả lập load test Edge Function validate-scan:
